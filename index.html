@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="robots" content="noindex, nofollow">
+<title>당일 설정</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --fg: var(--tg-theme-text-color, #1c1c1e);
+    --hint: var(--tg-theme-hint-color, #8e8e93);
+    --card: var(--tg-theme-secondary-bg-color, #f2f2f7);
+    --btn: var(--tg-theme-button-color, #2481cc);
+    --btn-fg: var(--tg-theme-button-text-color, #ffffff);
+    --warn: #d9480f;
+    --changed: rgba(36, 129, 204, .16);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px 12px 110px; background: var(--bg); color: var(--fg);
+         font: 15px/1.4 -apple-system, "Segoe UI", Roboto, "Noto Sans KR", sans-serif; }
+  h1 { font-size: 17px; margin: 4px 2px 10px; }
+  .hint { color: var(--hint); font-size: 13px; margin: 0 2px 10px; }
+  .card { background: var(--card); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px;
+          border: 2px solid transparent; }
+  .card.changed { border-color: var(--btn); background: var(--changed); }
+  .card.locked { opacity: .55; }
+  .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .name { font-weight: 700; font-size: 16px; }
+  .tag { font-size: 12px; color: var(--hint); }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  .row label { width: 52px; color: var(--hint); font-size: 13px; }
+  input[type=number] { width: 84px; padding: 8px 6px; font-size: 16px; text-align: center;
+                       border: 1px solid var(--hint); border-radius: 8px;
+                       background: var(--bg); color: var(--fg); }
+  input.bad { border-color: var(--warn); background: rgba(217, 72, 15, .12); }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  button.chip { padding: 6px 10px; border-radius: 16px; border: 1px solid var(--hint);
+                background: var(--bg); color: var(--fg); font-size: 13px; }
+  button.chip.on { background: var(--btn); color: var(--btn-fg); border-color: var(--btn); }
+  .seg { display: inline-flex; border-radius: 8px; overflow: hidden; border: 1px solid var(--hint); }
+  .seg button { padding: 7px 12px; border: 0; background: var(--bg); color: var(--fg); font-size: 14px; }
+  .seg button.on { background: var(--btn); color: var(--btn-fg); }
+  .seg button.on.stop { background: var(--warn); }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 12px 14px;
+         background: var(--bg); border-top: 1px solid var(--card); }
+  #sum { font-size: 12.5px; color: var(--hint); margin-bottom: 8px; max-height: 3.2em; overflow: hidden; }
+  #go { width: 100%; padding: 13px; border: 0; border-radius: 12px; font-size: 16px; font-weight: 700;
+        background: var(--btn); color: var(--btn-fg); }
+  #go:disabled { opacity: .4; }
+  #empty { color: var(--warn); padding: 20px 4px; }
+</style>
+</head>
+<body>
+<h1 id="title">당일 설정</h1>
+<p class="hint" id="sub"></p>
+<div id="all"></div>
+<div id="list"></div>
+<div id="empty" hidden>봇의 관리자 메뉴 <b>📋 당일 설정</b>에서 열어주세요. 이 페이지는 단독으로는 쓸 수 없습니다.</div>
+<div id="bar" hidden>
+  <div id="sum"></div>
+  <button id="go" type="button">적용</button>
+</div>
+
+<script>
+"use strict";
+// 이 페이지는 정적 파일 한 장이다. 서버로 아무것도 보내지 않는다 - [적용]을 누르면
+// Telegram.WebApp.sendData로 값이 봇에게만 돌아간다 (4096바이트 이내, 보내면 앱이 닫힌다).
+// 봇이 값을 다시 검사하므로 여기 검사는 사용자 편의용이다.
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+
+const MULT_CHIPS = [0, 0.3, 0.5, 0.7, 1, 1.5, 2];
+const LOC_CHIPS = [null, -12, -8, -5, 2, 5, 8];     // null = 평소대로
+const MAX_MULT = 3, MAX_LOC = 30;
+
+function readState() {
+  const q = new URLSearchParams(location.search).get("s")
+         || new URLSearchParams(location.hash.replace(/^#/, "")).get("s");
+  if (!q) return null;
+  try {
+    let b = q.replace(/-/g, "+").replace(/_/g, "/");
+    while (b.length % 4) b += "=";
+    const bytes = Uint8Array.from(atob(b), c => c.charCodeAt(0));
+    const s = JSON.parse(new TextDecoder().decode(bytes));
+    if (s.v !== 1 || !s.d || !Array.isArray(s.a)) return null;
+    return s;
+  } catch (e) { return null; }
+}
+
+const state = readState();
+const rows = [];        // {id, locked, cur:{p,m,l}, now:{p,m,l}, el:{...}}
+
+const $ = (id) => document.getElementById(id);
+const fmtL = (l) => (l === null ? "평소" : (l > 0 ? "+" : "") + l + "%");
+const fmtM = (m) => m + "배";
+
+function parseM(text) {
+  const t = String(text).trim();
+  if (t === "") return NaN;
+  const v = Number(t);
+  return Number.isFinite(v) && v >= 0 && v <= MAX_MULT ? Math.round(v * 10000) / 10000 : NaN;
+}
+function parseL(text) {            // 빈칸 = 평소(null), 틀린 값 = NaN
+  const t = String(text).trim();
+  if (t === "") return null;
+  const v = Number(t);
+  return Number.isFinite(v) && v >= -MAX_LOC && v <= MAX_LOC ? Math.round(v * 10000) / 10000 : NaN;
+}
+const same = (a, b) => (a === null || b === null) ? a === b : Math.abs(a - b) < 1e-9;
+
+function chip(label, on, handler) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "chip" + (on ? " on" : ""); b.textContent = label;
+  b.addEventListener("click", handler);
+  return b;
+}
+
+function build() {
+  $("title").textContent = state.d + " 주문표 설정";
+  $("sub").textContent = "이 거래일에만 적용됩니다. 바꾼 계좌는 파랗게 표시되고, [적용]을 눌러야 반영됩니다.";
+
+  // 전체에 한 번에
+  const all = document.createElement("div");
+  all.className = "card";
+  all.innerHTML = '<div class="head"><span class="name">전체 계좌에 한 번에</span>' +
+                  '<span class="tag">전송한 계좌 제외</span></div>';
+  const rowP = document.createElement("div"); rowP.className = "row";
+  rowP.innerHTML = "<label>매수</label>";
+  rowP.appendChild(chip("전체 재개", false, () => setAll("p", 0)));
+  rowP.appendChild(chip("전체 정지", false, () => setAll("p", 1)));
+  const rowM = document.createElement("div"); rowM.className = "row";
+  rowM.innerHTML = "<label>배수</label>";
+  const cm = document.createElement("div"); cm.className = "chips";
+  MULT_CHIPS.forEach(m => cm.appendChild(chip(fmtM(m), false, () => setAll("m", m))));
+  rowM.appendChild(cm);
+  const rowL = document.createElement("div"); rowL.className = "row";
+  rowL.innerHTML = "<label>LOC</label>";
+  const cl = document.createElement("div"); cl.className = "chips";
+  LOC_CHIPS.forEach(l => cl.appendChild(chip(fmtL(l), false, () => setAll("l", l))));
+  rowL.appendChild(cl);
+  all.append(rowP, rowM, rowL);
+  $("all").appendChild(all);
+
+  state.a.forEach(a => {
+    const r = { id: a.i, locked: !!a.x,
+                cur: { p: a.p ? 1 : 0, m: Number(a.m), l: a.l === null || a.l === undefined ? null : Number(a.l) } };
+    r.now = { ...r.cur };
+    const card = document.createElement("div");
+    card.className = "card" + (r.locked ? " locked" : "");
+    const head = document.createElement("div"); head.className = "head";
+    head.innerHTML = '<span class="name"></span><span class="tag"></span>';
+    head.firstChild.textContent = r.id;
+    head.lastChild.textContent = r.locked ? "📤 전송됨 — 여기서는 바꿀 수 없음" : "";
+    card.appendChild(head);
+
+    const rowP = document.createElement("div"); rowP.className = "row";
+    rowP.innerHTML = "<label>매수</label>";
+    const seg = document.createElement("div"); seg.className = "seg";
+    const bOn = document.createElement("button"); bOn.type = "button"; bOn.textContent = "▶ 정상";
+    const bOff = document.createElement("button"); bOff.type = "button"; bOff.textContent = "⏸ 정지";
+    seg.append(bOn, bOff); rowP.appendChild(seg);
+
+    const rowM = document.createElement("div"); rowM.className = "row";
+    rowM.innerHTML = "<label>배수</label>";
+    const inM = document.createElement("input");
+    inM.type = "number"; inM.inputMode = "decimal"; inM.step = "0.1"; inM.min = "0"; inM.max = String(MAX_MULT);
+    rowM.appendChild(inM);
+    const chM = document.createElement("div"); chM.className = "chips";
+    rowM.appendChild(chM);
+
+    const rowL = document.createElement("div"); rowL.className = "row";
+    rowL.innerHTML = "<label>LOC %</label>";
+    const inL = document.createElement("input");
+    inL.type = "number"; inL.inputMode = "decimal"; inL.step = "0.5"; inL.placeholder = "평소";
+    rowL.appendChild(inL);
+    const chL = document.createElement("div"); chL.className = "chips";
+    rowL.appendChild(chL);
+
+    card.append(rowP, rowM, rowL);
+    $("list").appendChild(card);
+    r.el = { card, bOn, bOff, inM, inL, chM, chL };
+
+    bOn.addEventListener("click", () => { if (!r.locked) { r.now.p = 0; refresh(); } });
+    bOff.addEventListener("click", () => { if (!r.locked) { r.now.p = 1; refresh(); } });
+    inM.addEventListener("input", () => { r.now.m = parseM(inM.value); refresh(true); });
+    inL.addEventListener("input", () => { r.now.l = parseL(inL.value); refresh(true); });
+    MULT_CHIPS.forEach(m => chM.appendChild(chip(fmtM(m), false, () => { if (!r.locked) { r.now.m = m; refresh(); } })));
+    LOC_CHIPS.forEach(l => chL.appendChild(chip(fmtL(l), false, () => { if (!r.locked) { r.now.l = l; refresh(); } })));
+    if (r.locked) [bOn, bOff, inM, inL, ...chM.children, ...chL.children].forEach(e => e.disabled = true);
+    rows.push(r);
+  });
+  $("bar").hidden = false;
+  refresh();
+}
+
+function setAll(key, value) {
+  rows.forEach(r => { if (!r.locked) r.now[key] = value; });
+  refresh();
+}
+
+function changes(r) {
+  const out = [];
+  if (r.now.p !== r.cur.p) out.push(r.now.p ? "⏸ 정지" : "▶ 재개");
+  if (!Number.isNaN(r.now.m) && !same(r.now.m, r.cur.m)) out.push("배수 " + r.cur.m + "→" + r.now.m);
+  if (!Number.isNaN(r.now.l) && !same(r.now.l, r.cur.l)) out.push("LOC " + fmtL(r.cur.l) + "→" + fmtL(r.now.l));
+  return out;
+}
+
+function refresh(typing) {
+  let bad = false, n = 0;
+  const lines = [];
+  rows.forEach(r => {
+    const e = r.el;
+    e.bOn.className = r.now.p === 0 ? "on" : "";
+    e.bOff.className = r.now.p === 1 ? "on stop" : "";
+    if (!typing || document.activeElement !== e.inM) e.inM.value = Number.isNaN(r.now.m) ? e.inM.value : r.now.m;
+    if (!typing || document.activeElement !== e.inL) e.inL.value = (Number.isNaN(r.now.l) || r.now.l === null) ? (Number.isNaN(r.now.l) ? e.inL.value : "") : r.now.l;
+    const mBad = Number.isNaN(r.now.m), lBad = Number.isNaN(r.now.l);
+    e.inM.className = mBad ? "bad" : ""; e.inL.className = lBad ? "bad" : "";
+    if (!r.locked && (mBad || lBad)) bad = true;
+    [...e.chM.children].forEach((b, i) => b.className = "chip" + (same(MULT_CHIPS[i], r.now.m) ? " on" : ""));
+    [...e.chL.children].forEach((b, i) => b.className = "chip" + (!lBad && same(LOC_CHIPS[i], r.now.l) ? " on" : ""));
+    const ch = r.locked ? [] : changes(r);
+    e.card.classList.toggle("changed", ch.length > 0);
+    if (ch.length) { n++; lines.push(r.id + " " + ch.join(" · ")); }
+  });
+  $("sum").textContent = bad ? "⚠ 배수는 0~" + MAX_MULT + ", LOC는 ±" + MAX_LOC + " 사이 숫자(빈칸=평소)로 입력하세요."
+                             : (n ? n + "개 계좌 변경: " + lines.join(" / ") : "바꾼 것이 없습니다.");
+  $("go").disabled = bad || n === 0;
+  $("go").textContent = n ? "적용 (" + n + "개 계좌)" : "적용";
+}
+
+function submit() {
+  const a = rows.filter(r => !r.locked).map(r => ({ i: r.id, p: r.now.p, m: r.now.m, l: r.now.l }));
+  const data = JSON.stringify({ v: 1, d: state.d, a });
+  // 일반 브라우저에서는 platform이 "unknown"이다. (키보드 버튼으로 연 Mini App은 initData가
+  // 비어 있을 수 있으므로 그걸로 판정하지 않는다.)
+  if (!tg || typeof tg.sendData !== "function" || !tg.platform || tg.platform === "unknown") {
+    $("sum").textContent = "텔레그램 안에서 열어야 적용할 수 있습니다.";
+    return;
+  }
+  try {
+    tg.sendData(data);
+  } catch (e) {
+    $("sum").textContent = "보내지 못했습니다: " + e.message + " — 봇의 [📝 설정 폼 열기] 버튼으로 다시 여세요.";
+  }
+}
+
+if (!state) {
+  $("empty").hidden = false;
+} else {
+  build();
+  $("go").addEventListener("click", submit);
+}
+</script>
+</body>
+</html>
