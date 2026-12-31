@@ -30,10 +30,12 @@
   .name { font-weight: 700; font-size: 16px; }
   .tag { font-size: 12px; color: var(--hint); }
   .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-  .row label { width: 52px; color: var(--hint); font-size: 13px; }
+  .row label { width: 62px; color: var(--hint); font-size: 13px; }
   input[type=number] { width: 84px; padding: 8px 6px; font-size: 16px; text-align: center;
                        border: 1px solid var(--hint); border-radius: 8px;
                        background: var(--bg); color: var(--fg); }
+  .amt { font-size: 15px; font-weight: 700; }
+  .amt .sub { font-size: 12px; font-weight: 400; color: var(--hint); margin-left: 6px; }
   input.bad { border-color: var(--warn); background: rgba(217, 72, 15, .12); }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; }
   button.chip { padding: 6px 10px; border-radius: 16px; border: 1px solid var(--hint);
@@ -71,8 +73,10 @@
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
 
-const MULT_CHIPS = [0, 0.3, 0.5, 0.7, 1, 1.5, 2];
-const LOC_CHIPS = [null, -12, -8, -5, 2, 5, 8];     // null = 평소대로
+// 선택지는 봇이 상태(mo/lo)로 보내 준다 - 필요 금액 표가 그 순서로 만들어지기 때문이다.
+// 상태에 없으면(옛 주소) 아래 기본값을 쓴다.
+let MULT_CHIPS = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+let LOC_CHIPS = [null, 5, 2, 1, 0, -2, -5, -7, -10];     // null = 평소대로
 const MAX_MULT = 3, MAX_LOC = 30;
 
 function readState() {
@@ -90,11 +94,25 @@ function readState() {
 }
 
 const state = readState();
+if (state) {
+  if (Array.isArray(state.mo) && state.mo.length) MULT_CHIPS = state.mo.map(Number);
+  if (Array.isArray(state.lo) && state.lo.length) LOC_CHIPS = state.lo.map(v => v === null ? null : Number(v));
+}
+
+// 필요 금액 표: &t=계좌1표~계좌2표~..., 표는 36진수 정수를 '.'로 이은 것.
+// 순서는 LOC 선택지(바깥) x 배수 선택지(안쪽). 칩에 없는 값(직접 입력)은 표에 없다.
+function readTables() {
+  const raw = new URLSearchParams(location.search).get("t");
+  if (!raw) return [];
+  return raw.split("~").map(x => x ? x.split(".").map(v => parseInt(v, 36)) : null);
+}
+const TABLES = state ? readTables() : [];
 const rows = [];        // {id, locked, cur:{p,m,l}, now:{p,m,l}, el:{...}}
 
 const $ = (id) => document.getElementById(id);
 const fmtL = (l) => (l === null ? "평소" : (l > 0 ? "+" : "") + l + "%");
-const fmtM = (m) => m + "배";
+const fmtM = (m) => (Number.isInteger(m) ? m.toFixed(1) : m) + "배";
+const fmtD = (v) => "$" + Math.round(v).toLocaleString("en-US");
 
 function parseM(text) {
   const t = String(text).trim();
@@ -140,7 +158,10 @@ function build() {
   const cl = document.createElement("div"); cl.className = "chips";
   LOC_CHIPS.forEach(l => cl.appendChild(chip(fmtL(l), false, () => setAll("l", l))));
   rowL.appendChild(cl);
-  all.append(rowP, rowM, rowL);
+  const rowT = document.createElement("div"); rowT.className = "row";
+  rowT.innerHTML = '<label>필요 금액</label><span class="amt" id="tot"></span>';
+  rowT.hidden = !state.a.some(a => a.n !== undefined && a.n !== null);
+  all.append(rowP, rowM, rowL, rowT);
   $("all").appendChild(all);
 
   state.a.forEach(a => {
@@ -178,9 +199,16 @@ function build() {
     const chL = document.createElement("div"); chL.className = "chips";
     rowL.appendChild(chL);
 
-    card.append(rowP, rowM, rowL);
+    const rowA = document.createElement("div"); rowA.className = "row";
+    rowA.innerHTML = '<label>필요 금액</label><span class="amt"></span>';
+    const amt = rowA.querySelector(".amt");
+    r.n = (a.n === undefined || a.n === null) ? null : Number(a.n);
+    r.table = TABLES[state.a.indexOf(a)] || null;
+    if (r.n === null) rowA.hidden = true;
+
+    card.append(rowP, rowM, rowL, rowA);
     $("list").appendChild(card);
-    r.el = { card, bOn, bOff, inM, inL, chM, chL };
+    r.el = { card, bOn, bOff, inM, inL, chM, chL, amt, rowA };
 
     bOn.addEventListener("click", () => { if (!r.locked) { r.now.p = 0; refresh(); } });
     bOff.addEventListener("click", () => { if (!r.locked) { r.now.p = 1; refresh(); } });
@@ -200,6 +228,21 @@ function setAll(key, value) {
   refresh();
 }
 
+// 이 계좌가 지금 선택대로 되면 필요한 금액. 모르면 null.
+function amountOf(r) {
+  if (r.n === null) return null;
+  if (r.locked) return r.n;                     // 이미 전송한 주문표 그대로
+  if (r.now.p === 1) return 0;                  // 정지 = 신규 매수 없음
+  const mi = MULT_CHIPS.findIndex(m => same(m, r.now.m));
+  const li = LOC_CHIPS.findIndex(l => same(l, r.now.l));
+  if (mi >= 0 && li >= 0 && r.table) {
+    const v = r.table[li * MULT_CHIPS.length + mi];
+    if (Number.isFinite(v)) return v;
+  }
+  if (r.cur.p === 0 && same(r.now.m, r.cur.m) && same(r.now.l, r.cur.l)) return r.n;   // 안 바꿨다
+  return null;                                  // 직접 입력한 값 - 표에 없다
+}
+
 function changes(r) {
   const out = [];
   if (r.now.p !== r.cur.p) out.push(r.now.p ? "⏸ 정지" : "▶ 재개");
@@ -209,7 +252,7 @@ function changes(r) {
 }
 
 function refresh(typing) {
-  let bad = false, n = 0;
+  let bad = false, n = 0, total = 0, unknown = false, shown = 0;
   const lines = [];
   rows.forEach(r => {
     const e = r.el;
@@ -222,12 +265,30 @@ function refresh(typing) {
     if (!r.locked && (mBad || lBad)) bad = true;
     [...e.chM.children].forEach((b, i) => b.className = "chip" + (same(MULT_CHIPS[i], r.now.m) ? " on" : ""));
     [...e.chL.children].forEach((b, i) => b.className = "chip" + (!lBad && same(LOC_CHIPS[i], r.now.l) ? " on" : ""));
+    const v = amountOf(r);
+    if (r.n !== null) {
+      if (v === null) { e.amt.textContent = "— (칩으로 고르면 표시)"; }
+      else {
+        e.amt.textContent = fmtD(v);
+        if (!r.locked && r.cur.p === 0 && Math.round(v) !== Math.round(r.n)) {
+          const sub = document.createElement("span"); sub.className = "sub";
+          sub.textContent = "(지금 " + fmtD(r.n) + ")"; e.amt.appendChild(sub);
+        }
+        if (r.locked) { const sub = document.createElement("span"); sub.className = "sub";
+          sub.textContent = "전송된 주문표"; e.amt.appendChild(sub); }
+      }
+      if (v === null) unknown = true; else total += v;
+      shown++;
+    }
     const ch = r.locked ? [] : changes(r);
     e.card.classList.toggle("changed", ch.length > 0);
     if (ch.length) { n++; lines.push(r.id + " " + ch.join(" · ")); }
   });
   $("sum").textContent = bad ? "⚠ 배수는 0~" + MAX_MULT + ", LOC는 ±" + MAX_LOC + " 사이 숫자(빈칸=평소)로 입력하세요."
                              : (n ? n + "개 계좌 변경: " + lines.join(" / ") : "바꾼 것이 없습니다.");
+  if (shown) {
+    $("tot").textContent = "합계 " + fmtD(total) + (unknown ? " + 직접 입력한 계좌(미표시)" : "");
+  }
   $("go").disabled = bad || n === 0;
   $("go").textContent = n ? "적용 (" + n + "개 계좌)" : "적용";
 }
